@@ -3,7 +3,8 @@
 use crate::{Message, Result};
 
 /// `Client` is a trait representing the HTTP transport layer of the analytics library.
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait Client {
     /// Send a single message to Segment using the given write key.
     ///
