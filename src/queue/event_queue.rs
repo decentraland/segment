@@ -1,10 +1,23 @@
-use std::{collections::VecDeque, path::Path, time::Duration};
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{path::Path, time::Duration};
 
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{params, Connection};
 use thiserror::Error;
 
 use crate::Message;
 
+/// The error of the storage behind a queue: SQLite natively, the origin's private file system on
+/// `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub type StoreError = rusqlite::Error;
+/// The error of the storage behind a queue: SQLite natively, the origin's private file system on
+/// `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub type StoreError = std::io::Error;
+
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_EVENT_COUNT_LIMIT: u32 = 200;
 
 #[derive(Error, Debug)]
@@ -12,8 +25,8 @@ pub enum AnalyticsError {}
 
 #[derive(Error, Debug)]
 pub enum EnqueError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    #[error("storage error: {0}")]
+    Sqlite(#[from] StoreError),
     #[error("serialize json error {0}")]
     Json(#[from] serde_json::Error),
     #[error("limit reached error")]
@@ -22,8 +35,8 @@ pub enum EnqueError {
 
 #[derive(Error, Debug)]
 pub enum PeekError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    #[error("storage error: {0}")]
+    Sqlite(#[from] StoreError),
     #[error("deserialize json error {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -40,14 +53,16 @@ pub trait AnalyticsEventQueue {
     fn peek(&mut self) -> Result<Option<AnalyticsEvent>, PeekError>;
 
     /// Removes the event. `Err` means the event is still there.
-    fn consume(&mut self, id: u64) -> Result<(), rusqlite::Error>;
+    fn consume(&mut self, id: u64) -> Result<(), StoreError>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct PersistentAnalyticsEventQueue {
     conn: Connection,
     event_count_limit: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PersistentAnalyticsEventQueue {
     /// Opens the file as its only writer: the lock taken by the first write is kept until the connection closes,
     /// and a file locked by another connection fails at once with `SQLITE_BUSY` instead of waiting out a timeout.
@@ -89,6 +104,7 @@ impl PersistentAnalyticsEventQueue {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AnalyticsEventQueue for PersistentAnalyticsEventQueue {
     fn enque(&mut self, msg: Message) -> Result<(), EnqueError> {
         let json = serde_json::to_string(&msg)?;
@@ -131,7 +147,7 @@ impl AnalyticsEventQueue for PersistentAnalyticsEventQueue {
         }
     }
 
-    fn consume(&mut self, id: u64) -> Result<(), rusqlite::Error> {
+    fn consume(&mut self, id: u64) -> Result<(), StoreError> {
         self.conn
             .execute("DELETE FROM analytics_events WHERE id = ?1", params![id])
             .map(|_| ())
@@ -151,6 +167,12 @@ impl InMemoryAnalyticsEventQueue {
             next_id: 1,
             event_count_limit: event_count_limit as usize,
         }
+    }
+
+    /// The messages held, oldest first.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn messages(&self) -> impl Iterator<Item = &Message> {
+        self.events.iter().map(|event| &event.message)
     }
 
     fn trim_oldest(&mut self) {
@@ -186,7 +208,7 @@ impl AnalyticsEventQueue for InMemoryAnalyticsEventQueue {
         Ok(self.events.back().cloned())
     }
 
-    fn consume(&mut self, id: u64) -> Result<(), rusqlite::Error> {
+    fn consume(&mut self, id: u64) -> Result<(), StoreError> {
         if let Some(pos) = self.events.iter().position(|e| e.id == id) {
             self.events.remove(pos);
         }
@@ -195,11 +217,13 @@ impl AnalyticsEventQueue for InMemoryAnalyticsEventQueue {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub enum CombinedAnalyticsEventQueue {
     Persistent(PersistentAnalyticsEventQueue),
     InMemory(InMemoryAnalyticsEventQueue),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AnalyticsEventQueue for CombinedAnalyticsEventQueue {
     fn enque(&mut self, msg: Message) -> Result<(), EnqueError> {
         match self {
@@ -215,7 +239,7 @@ impl AnalyticsEventQueue for CombinedAnalyticsEventQueue {
         }
     }
 
-    fn consume(&mut self, id: u64) -> Result<(), rusqlite::Error> {
+    fn consume(&mut self, id: u64) -> Result<(), StoreError> {
         match self {
             Self::Persistent(queue) => queue.consume(id),
             Self::InMemory(queue) => queue.consume(id),
@@ -223,11 +247,13 @@ impl AnalyticsEventQueue for CombinedAnalyticsEventQueue {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub enum CombinedAnalyticsEventQueueNewResult {
     Persistent(CombinedAnalyticsEventQueue),
     FallbackToInMemory(CombinedAnalyticsEventQueue, rusqlite::Error),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CombinedAnalyticsEventQueue {
     pub fn new<P: AsRef<Path>>(
         path: P,
@@ -263,6 +289,26 @@ mod tests {
             timestamp: Some(time::OffsetDateTime::UNIX_EPOCH),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn the_in_memory_queue_keeps_the_newest_messages_oldest_first() {
+        let mut queue = InMemoryAnalyticsEventQueue::new(2);
+        for event in ["first", "second", "third"] {
+            let mut message = track();
+            if let Message::Track(track) = &mut message {
+                track.event = event.to_owned();
+            }
+            queue.enque(message).unwrap();
+        }
+        let events: Vec<_> = queue
+            .messages()
+            .map(|message| match message {
+                Message::Track(track) => track.event.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(events, ["second", "third"]);
     }
 
     #[test]

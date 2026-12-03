@@ -38,11 +38,11 @@ impl HttpClient {
 
     /// Construct a new `HttpClient` allowing to override the Segment API host
     pub fn new_with_host(host: String) -> HttpClient {
+        let builder = reqwest::Client::builder();
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = builder.connect_timeout(Duration::new(10, 0));
         HttpClient {
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::new(10, 0))
-                .build()
-                .unwrap(),
+            client: builder.build().unwrap(),
             host,
         }
     }
@@ -82,7 +82,8 @@ impl HttpClient {
     }
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl Client for HttpClient {
     async fn send(&self, write_key: String, msg: Message) -> Result<()> {
         const ATTEMPTS: u8 = 3;
@@ -123,7 +124,7 @@ impl Client for HttpClient {
                             }
 
                             let delay = Self::backoff_delay(i);
-                            tokio::time::sleep(delay).await;
+                            crate::timer::sleep(delay).await;
                             continue;
                         }
                     }
@@ -131,7 +132,7 @@ impl Client for HttpClient {
                 Err(e) => {
                     last_error = Some(e);
                     let delay = Self::backoff_delay(i);
-                    tokio::time::sleep(delay).await;
+                    crate::timer::sleep(delay).await;
                     continue;
                 }
             }

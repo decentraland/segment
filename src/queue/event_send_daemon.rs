@@ -1,10 +1,19 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 use std::{
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use thiserror::Error;
-use tokio::{sync::Mutex, task::JoinHandle, time::sleep};
+use tokio::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::task::JoinHandle;
+
+use crate::timer::sleep;
 
 use crate::{
     queue::event_queue::{AnalyticsEvent, AnalyticsEventQueue, PeekError},
@@ -35,13 +44,13 @@ pub enum SendError {
         source: reqwest::Error,
     },
     /// The queue could not be read.
-    #[error("sqlite error: {0}")]
-    Queue(rusqlite::Error),
+    #[error("storage error: {0}")]
+    Queue(crate::queue::event_queue::StoreError),
     /// The row was sent or dropped but could not be removed.
     #[error("message {item_id} cannot be removed: {source}")]
     Unremoved {
         item_id: u64,
-        source: rusqlite::Error,
+        source: crate::queue::event_queue::StoreError,
     },
 }
 
@@ -93,93 +102,128 @@ pub struct AnalyticsEventSendDaemon<TClient: Client + Send> {
     process_delay: Duration,
     write_key: String,
     client: Arc<Mutex<TClient>>,
+    /// Set by `stop`; the running loop ends at its next turn.
+    stopped: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
     task: Option<JoinHandle<()>>,
 }
 
 impl<TClient: Client + Send + 'static> AnalyticsEventSendDaemon<TClient> {
+    /// Runs the send loop on `async_runtime` until `stop`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start<EF>(&mut self, async_runtime: tokio::runtime::Handle, on_failure: EF)
     where
         EF: Fn(SendFailure<'_>) + Send + Sync + 'static,
     {
         self.stop();
+        let stopped = self.stopped.clone();
+        let run = Self::run(
+            self.queue.clone(),
+            self.client.clone(),
+            self.write_key.clone(),
+            self.process_delay,
+            stopped,
+            on_failure,
+        );
+        self.task = Some(async_runtime.spawn(run));
+    }
 
-        let client = self.client.clone();
-        let queue = self.queue.clone();
-        let write_key = self.write_key.clone();
-        let mut back_off = RetryBackOff::new(self.process_delay);
+    /// Runs the send loop on the current JavaScript task queue until `stop`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_local<EF>(&mut self, on_failure: EF)
+    where
+        EF: Fn(SendFailure<'_>) + 'static,
+    {
+        self.stop();
+        let stopped = self.stopped.clone();
+        wasm_bindgen_futures::spawn_local(Self::run(
+            self.queue.clone(),
+            self.client.clone(),
+            self.write_key.clone(),
+            self.process_delay,
+            stopped,
+            on_failure,
+        ));
+    }
+
+    async fn run<EF: Fn(SendFailure<'_>)>(
+        queue: Arc<Mutex<dyn AnalyticsEventQueue + Send>>,
+        client: Arc<Mutex<TClient>>,
+        write_key: String,
+        process_delay: Duration,
+        stopped: Arc<AtomicBool>,
+        on_failure: EF,
+    ) {
+        let mut back_off = RetryBackOff::new(process_delay);
         // A row that was sent or dropped but could not be removed: it is only removed again, never sent again.
         let mut settled: Option<u64> = None;
         // A condition that persists across retries is reported once per failure streak.
         let mut streak_reported = false;
 
-        let handle = async_runtime.spawn(async move {
-            loop {
-                match Self::send(queue.clone(), client.clone(), write_key.clone(), settled).await {
-                    Ok(SendResult::Sent) => {
-                        settled = None;
-                        streak_reported = false;
-                        back_off.reset();
-                    }
-                    Ok(SendResult::QueueEmpty) => {
-                        settled = None;
-                        streak_reported = false;
-                        back_off.reset();
-                        sleep(EMPTY_QUEUE_POLL_DELAY).await;
-                    }
-                    Err(e) => match &e {
-                        SendError::Dropped { item_id, .. } => {
-                            on_failure(SendFailure::WillDrop(&e));
-
-                            // Back off before retrying the removal.
-                            if let Err(source) = queue.lock().await.consume(*item_id) {
-                                settled = Some(*item_id);
-                                let unremoved = SendError::Unremoved {
-                                    item_id: *item_id,
-                                    source,
-                                };
-                                report_first_of_streak(
-                                    &mut streak_reported,
-                                    &on_failure,
-                                    SendFailure::WillRetry(&unremoved),
-                                );
-                                sleep(back_off.current()).await;
-                                back_off.grow();
-                            }
-                        }
-                        SendError::UnreadableRow(_) => {
-                            on_failure(SendFailure::WillDrop(&e));
-                        }
-                        SendError::Network { .. } => {
-                            sleep(back_off.current()).await;
-                            back_off.grow();
-                        }
-                        SendError::Rejected { .. } => {
-                            report_first_of_streak(
-                                &mut streak_reported,
-                                &on_failure,
-                                SendFailure::WillRetry(&e),
-                            );
-                            sleep(back_off.current()).await;
-                            back_off.grow();
-                        }
-                        SendError::Queue(_) | SendError::Unremoved { .. } => {
-                            if let SendError::Unremoved { item_id, .. } = &e {
-                                settled = Some(*item_id);
-                            }
-                            report_first_of_streak(
-                                &mut streak_reported,
-                                &on_failure,
-                                SendFailure::WillRetry(&e),
-                            );
-                            sleep(back_off.current()).await;
-                            back_off.grow();
-                        }
-                    },
+        while !stopped.load(Ordering::Relaxed) {
+            match Self::send_next(queue.clone(), client.clone(), write_key.clone(), settled).await {
+                Ok(SendResult::Sent) => {
+                    settled = None;
+                    streak_reported = false;
+                    back_off.reset();
                 }
-            }
-        });
+                Ok(SendResult::QueueEmpty) => {
+                    settled = None;
+                    streak_reported = false;
+                    back_off.reset();
+                    sleep(EMPTY_QUEUE_POLL_DELAY).await;
+                }
+                Err(e) => match &e {
+                    SendError::Dropped { item_id, .. } => {
+                        on_failure(SendFailure::WillDrop(&e));
 
-        self.task = Some(handle);
+                        // Back off before retrying the removal.
+                        if let Err(source) = queue.lock().await.consume(*item_id) {
+                            settled = Some(*item_id);
+                            let unremoved = SendError::Unremoved {
+                                item_id: *item_id,
+                                source,
+                            };
+                            report_first_of_streak(
+                                &mut streak_reported,
+                                &on_failure,
+                                SendFailure::WillRetry(&unremoved),
+                            );
+                            sleep(back_off.current()).await;
+                            back_off.grow();
+                        }
+                    }
+                    SendError::UnreadableRow(_) => {
+                        on_failure(SendFailure::WillDrop(&e));
+                    }
+                    SendError::Network { .. } => {
+                        sleep(back_off.current()).await;
+                        back_off.grow();
+                    }
+                    SendError::Rejected { .. } => {
+                        report_first_of_streak(
+                            &mut streak_reported,
+                            &on_failure,
+                            SendFailure::WillRetry(&e),
+                        );
+                        sleep(back_off.current()).await;
+                        back_off.grow();
+                    }
+                    SendError::Queue(_) | SendError::Unremoved { .. } => {
+                        if let SendError::Unremoved { item_id, .. } = &e {
+                            settled = Some(*item_id);
+                        }
+                        report_first_of_streak(
+                            &mut streak_reported,
+                            &on_failure,
+                            SendFailure::WillRetry(&e),
+                        );
+                        sleep(back_off.current()).await;
+                        back_off.grow();
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -206,18 +250,22 @@ impl<TClient: Client + Send> AnalyticsEventSendDaemon<TClient> {
             process_delay: process_delay.unwrap_or(DEFAULT_PROCESS_DELAY_AFTER_ERROR),
             write_key,
             client: Arc::new(Mutex::new(client)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
             task: None,
         }
     }
 
     pub fn stop(&mut self) {
-        if let Some(task) = &self.task {
-            // TODO use notify for graceful cancellation
+        self.stopped.store(true, Ordering::Relaxed);
+        self.stopped = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(task) = self.task.take() {
             task.abort();
-            self.task = None;
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn wait_until_empty_queue_or_abandon(&self, timeout: Option<Duration>) {
         const CHECK_PERIOD: Duration = Duration::from_millis(50);
         let timeout = timeout.unwrap_or(Duration::from_millis(500));
@@ -241,7 +289,7 @@ impl<TClient: Client + Send> AnalyticsEventSendDaemon<TClient> {
         }
     }
 
-    async fn send(
+    async fn send_next(
         queue: Arc<Mutex<dyn AnalyticsEventQueue + Send>>,
         client: Arc<Mutex<TClient>>,
         write_key: String,
