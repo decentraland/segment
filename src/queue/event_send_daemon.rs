@@ -1,12 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -102,10 +96,12 @@ pub struct AnalyticsEventSendDaemon<TClient: Client + Send> {
     process_delay: Duration,
     write_key: String,
     client: Arc<Mutex<TClient>>,
-    /// Set by `stop`; the running loop ends at its next turn.
-    stopped: Arc<AtomicBool>,
+    /// The running loop, aborted by `stop`.
     #[cfg(not(target_arch = "wasm32"))]
     task: Option<JoinHandle<()>>,
+    /// Dropped by `stop`, which ends the running loop at its next await.
+    #[cfg(target_arch = "wasm32")]
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl<TClient: Client + Send + 'static> AnalyticsEventSendDaemon<TClient> {
@@ -116,13 +112,11 @@ impl<TClient: Client + Send + 'static> AnalyticsEventSendDaemon<TClient> {
         EF: Fn(SendFailure<'_>) + Send + Sync + 'static,
     {
         self.stop();
-        let stopped = self.stopped.clone();
         let run = Self::run(
             self.queue.clone(),
             self.client.clone(),
             self.write_key.clone(),
             self.process_delay,
-            stopped,
             on_failure,
         );
         self.task = Some(async_runtime.spawn(run));
@@ -135,15 +129,18 @@ impl<TClient: Client + Send + 'static> AnalyticsEventSendDaemon<TClient> {
         EF: Fn(SendFailure<'_>) + 'static,
     {
         self.stop();
-        let stopped = self.stopped.clone();
-        wasm_bindgen_futures::spawn_local(Self::run(
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        self.cancel = Some(cancel);
+        let run = Self::run(
             self.queue.clone(),
             self.client.clone(),
             self.write_key.clone(),
             self.process_delay,
-            stopped,
             on_failure,
-        ));
+        );
+        wasm_bindgen_futures::spawn_local(futures_lite::future::or(run, async {
+            let _ = cancelled.await;
+        }));
     }
 
     async fn run<EF: Fn(SendFailure<'_>)>(
@@ -151,7 +148,6 @@ impl<TClient: Client + Send + 'static> AnalyticsEventSendDaemon<TClient> {
         client: Arc<Mutex<TClient>>,
         write_key: String,
         process_delay: Duration,
-        stopped: Arc<AtomicBool>,
         on_failure: EF,
     ) {
         let mut back_off = RetryBackOff::new(process_delay);
@@ -160,7 +156,7 @@ impl<TClient: Client + Send + 'static> AnalyticsEventSendDaemon<TClient> {
         // A condition that persists across retries is reported once per failure streak.
         let mut streak_reported = false;
 
-        while !stopped.load(Ordering::Relaxed) {
+        loop {
             match Self::send_next(queue.clone(), client.clone(), write_key.clone(), settled).await {
                 Ok(SendResult::Sent) => {
                     settled = None;
@@ -250,19 +246,21 @@ impl<TClient: Client + Send> AnalyticsEventSendDaemon<TClient> {
             process_delay: process_delay.unwrap_or(DEFAULT_PROCESS_DELAY_AFTER_ERROR),
             write_key,
             client: Arc::new(Mutex::new(client)),
-            stopped: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
             task: None,
+            #[cfg(target_arch = "wasm32")]
+            cancel: None,
         }
     }
 
+    /// Ends the running loop at its next await; an event whose send was under way stays queued.
     pub fn stop(&mut self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        self.stopped = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        #[cfg(target_arch = "wasm32")]
+        drop(self.cancel.take());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

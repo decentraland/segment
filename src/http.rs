@@ -19,6 +19,10 @@ pub struct HttpClient {
 /// The Segment-hosted Tracking API, used when no other host is given.
 pub const DEFAULT_HOST: &str = "https://api.segment.io";
 
+/// How long one send waits for its answer on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const WASM_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl Default for HttpClient {
     fn default() -> Self {
         HttpClient::new_with_host(DEFAULT_HOST.to_owned())
@@ -67,10 +71,11 @@ impl HttpClient {
     fn new_send_request(&self, write_key: &str, msg: &Message) -> reqwest::RequestBuilder {
         let path: String = self.path_from_msg_type(&msg);
 
-        self.client
-            .post(&path)
-            .basic_auth(write_key, Some(""))
-            .json(&msg)
+        let request = self.client.post(&path);
+        // A browser client has no client-wide timeout; natively the client's own applies.
+        #[cfg(target_arch = "wasm32")]
+        let request = request.timeout(WASM_SEND_TIMEOUT);
+        request.basic_auth(write_key, Some("")).json(&msg)
     }
 
     fn backoff_delay(attempt: u8) -> Duration {

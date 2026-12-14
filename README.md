@@ -77,10 +77,10 @@ deserialize is removed on `peek`, so the queue moves past it. What to do with a 
 to the consumer, which sees the `rusqlite::Error`.
 
 On `wasm32` there is no SQLite: `queue::opfs::OpfsAnalyticsEventQueue` holds the events in memory and `snapshot()`
-gives what to write to the origin's private file system. Each write goes to one of two slot files (`<name>.a`,
-`<name>.b`) framed with its sequence number and length, so a write cut short leaves the previous one, and `open` reads
-the newest whole slot. The crate builds for `wasm32` with `tokio` `sync` only; the daemon runs there through
-`start_local`, on the JavaScript task queue.
+gives what to write to the origin's private file system, one snapshot at a time. Each write goes to one of two slot
+files (`<name>.a`, `<name>.b`) framed with its sequence number and length, so a write cut short leaves the previous one,
+and `open` reads the newest whole slot that deserializes. The crate builds for `wasm32` with `tokio` `sync` only; the
+daemon runs there through `start_local`, on the JavaScript task queue, and each send times out after 15 s.
 
 `queue::event_send_daemon::AnalyticsEventSendDaemon` retries a failed send with a delay that doubles up to 60 s and
 retries a network failure silently. The string error callback given to `start` receives genuine

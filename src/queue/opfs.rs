@@ -20,11 +20,12 @@ use super::{
 };
 use crate::Message;
 
-/// The latest whole write and whether the queue changed since it.
+/// The latest whole write, whether the queue changed since it, and whether a snapshot is out.
 #[derive(Default)]
 struct SaveState {
     seq: AtomicU64,
     unsaved: AtomicBool,
+    in_flight: AtomicBool,
 }
 
 /// [`InMemoryAnalyticsEventQueue`] that [`snapshot`](Self::snapshot) saves to the file `name`
@@ -36,16 +37,14 @@ pub struct OpfsAnalyticsEventQueue {
 }
 
 impl OpfsAnalyticsEventQueue {
-    /// The queue the newest whole write of `name` holds, oldest messages first, capped at
-    /// `event_count_limit`; empty when there is none or it does not deserialize.
+    /// The queue the newest whole write of `name` that deserializes holds, oldest messages first,
+    /// capped at `event_count_limit`; empty when there is none.
     pub async fn open(name: &str, event_count_limit: u32) -> io::Result<Self> {
         let mut events = InMemoryAnalyticsEventQueue::new(event_count_limit);
-        let newest = slots::newest(&read_slots(name).await?);
-        let seq = newest.as_ref().map_or(0, |(seq, _)| *seq);
-        let saved: Vec<Message> = newest
-            .and_then(|(_, contents)| serde_json::from_str(&contents).ok())
-            .unwrap_or_default();
-        for message in saved {
+        let (seq, saved) = slots::newest_readable(&read_slots(name).await?, |contents| {
+            serde_json::from_str::<Vec<Message>>(contents).ok()
+        });
+        for message in saved.unwrap_or_default() {
             // an id overflow cannot happen on a capped queue
             let _ = events.enque(message);
         }
@@ -55,13 +54,20 @@ impl OpfsAnalyticsEventQueue {
             state: Arc::new(SaveState {
                 seq: AtomicU64::new(seq),
                 unsaved: AtomicBool::new(false),
+                in_flight: AtomicBool::new(false),
             }),
         })
     }
 
-    /// The queue's messages to write, when it changed since the latest write began; `None` otherwise.
+    /// The queue's messages to write, when it changed since the latest write began. `None` when it
+    /// did not, or while an earlier snapshot is out: one snapshot at a time, so writes land in the
+    /// order they were taken, and the change waits for the next call after it.
     pub fn snapshot(&self) -> Option<OpfsSnapshot> {
+        if self.state.in_flight.swap(true, Ordering::Relaxed) {
+            return None;
+        }
         if !self.state.unsaved.swap(false, Ordering::Relaxed) {
+            self.state.in_flight.store(false, Ordering::Relaxed);
             return None;
         }
         let messages: Vec<&Message> = self.events.messages().collect();
@@ -69,6 +75,7 @@ impl OpfsAnalyticsEventQueue {
             name: self.name.clone(),
             contents: serde_json::to_vec(&messages).expect("messages serialize"),
             state: self.state.clone(),
+            written: false,
         })
     }
 
@@ -95,17 +102,19 @@ impl AnalyticsEventQueue for OpfsAnalyticsEventQueue {
     }
 }
 
-/// The contents of an [`OpfsAnalyticsEventQueue`] at one moment, to write.
+/// The contents of an [`OpfsAnalyticsEventQueue`] at one moment, to write. Dropped unwritten (a
+/// failed or cancelled write included), the queue counts as changed again.
 pub struct OpfsSnapshot {
     name: String,
     contents: Vec<u8>,
     state: Arc<SaveState>,
+    written: bool,
 }
 
 impl OpfsSnapshot {
     /// Writes the contents to the slot that does not hold the latest whole write. On failure the
-    /// queue counts as changed again, and the next write goes to the same slot.
-    pub async fn write(self) -> io::Result<()> {
+    /// next write goes to the same slot.
+    pub async fn write(mut self) -> io::Result<()> {
         let seq = self.state.seq.load(Ordering::Relaxed) + 1;
         let result = async {
             let mut file = web_fs::File::create(slots::slot_name(&self.name, seq)).await?;
@@ -113,11 +122,20 @@ impl OpfsSnapshot {
             file.flush().await
         }
         .await;
-        match result {
-            Ok(()) => self.state.seq.store(seq, Ordering::Relaxed),
-            Err(_) => self.state.unsaved.store(true, Ordering::Relaxed),
+        if result.is_ok() {
+            self.state.seq.store(seq, Ordering::Relaxed);
+            self.written = true;
         }
         result
+    }
+}
+
+impl Drop for OpfsSnapshot {
+    fn drop(&mut self) {
+        if !self.written {
+            self.state.unsaved.store(true, Ordering::Relaxed);
+        }
+        self.state.in_flight.store(false, Ordering::Relaxed);
     }
 }
 
