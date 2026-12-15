@@ -19,6 +19,10 @@ pub struct HttpClient {
 /// The Segment-hosted Tracking API, used when no other host is given.
 pub const DEFAULT_HOST: &str = "https://api.segment.io";
 
+/// How long one send waits for its answer on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const WASM_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl Default for HttpClient {
     fn default() -> Self {
         HttpClient::new_with_host(DEFAULT_HOST.to_owned())
@@ -38,11 +42,11 @@ impl HttpClient {
 
     /// Construct a new `HttpClient` allowing to override the Segment API host
     pub fn new_with_host(host: String) -> HttpClient {
+        let builder = reqwest::Client::builder();
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = builder.connect_timeout(Duration::new(10, 0));
         HttpClient {
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::new(10, 0))
-                .build()
-                .unwrap(),
+            client: builder.build().unwrap(),
             host,
         }
     }
@@ -67,10 +71,11 @@ impl HttpClient {
     fn new_send_request(&self, write_key: &str, msg: &Message) -> reqwest::RequestBuilder {
         let path: String = self.path_from_msg_type(&msg);
 
-        self.client
-            .post(&path)
-            .basic_auth(write_key, Some(""))
-            .json(&msg)
+        let request = self.client.post(&path);
+        // A browser client has no client-wide timeout; natively the client's own applies.
+        #[cfg(target_arch = "wasm32")]
+        let request = request.timeout(WASM_SEND_TIMEOUT);
+        request.basic_auth(write_key, Some("")).json(&msg)
     }
 
     fn backoff_delay(attempt: u8) -> Duration {
@@ -82,7 +87,8 @@ impl HttpClient {
     }
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl Client for HttpClient {
     async fn send(&self, write_key: String, msg: Message) -> Result<()> {
         const ATTEMPTS: u8 = 3;
@@ -123,7 +129,7 @@ impl Client for HttpClient {
                             }
 
                             let delay = Self::backoff_delay(i);
-                            tokio::time::sleep(delay).await;
+                            crate::timer::sleep(delay).await;
                             continue;
                         }
                     }
@@ -131,7 +137,7 @@ impl Client for HttpClient {
                 Err(e) => {
                     last_error = Some(e);
                     let delay = Self::backoff_delay(i);
-                    tokio::time::sleep(delay).await;
+                    crate::timer::sleep(delay).await;
                     continue;
                 }
             }

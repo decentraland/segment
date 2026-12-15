@@ -16,16 +16,26 @@ reqwest = { version = "0.12.12", features = ["json"], default-features = false }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.135"
 thiserror = "2.0.9"
+tokio = { version = "1.44.1", features = ["sync"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1.44.1", features = ["full"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-lite = "2"
+gloo-timers = { version = "0.3", features = ["futures"] }
+time = { version = "0.3.37", features = ["wasm-bindgen"] }
+wasm-bindgen-futures = "0.4"
+web-fs = "0.2.6"
+
 [target.'cfg(target_os = "macos")'.dependencies]
-rusqlite = { version = "0.37.0" }
+rusqlite = { version = ">=0.32, <0.38" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-rusqlite = { version = "0.37.0", features = ["bundled"] }
+rusqlite = { version = ">=0.32, <0.38", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rusqlite = { version = "0.37.0", features = ["bundled"] }
+rusqlite = { version = ">=0.32, <0.38", features = ["bundled"] }
 
 [dev-dependencies]
 http = "1"

@@ -7,6 +7,7 @@ mod errors;
 mod http;
 pub mod message;
 pub mod queue;
+mod timer;
 
 pub use auto_batcher::AutoBatcher;
 pub use batcher::Batcher;
