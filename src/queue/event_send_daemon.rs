@@ -173,8 +173,9 @@ impl<TClient: Client + Send + 'static> AnalyticsEventSendDaemon<TClient> {
                     SendError::Dropped { item_id, .. } => {
                         on_failure(SendFailure::WillDrop(&e));
 
-                        // Back off before retrying the removal.
-                        if let Err(source) = queue.lock().await.consume(*item_id) {
+                        // Back off before retrying the removal, with the queue unlocked.
+                        let removed = queue.lock().await.consume(*item_id);
+                        if let Err(source) = removed {
                             settled = Some(*item_id);
                             let unremoved = SendError::Unremoved {
                                 item_id: *item_id,
@@ -671,6 +672,42 @@ mod tests {
         assert_eq!(removals.load(Ordering::Relaxed), 3);
         assert_eq!(sends.load(Ordering::Relaxed), 1);
         assert_eq!(faults.load(Ordering::Relaxed), 1);
+        daemon.stop();
+    }
+
+    /// A dropped row that cannot be removed waits out its back-off with the queue unlocked.
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_stays_unlocked_while_a_failed_removal_backs_off() {
+        struct RejectingClient;
+
+        #[async_trait::async_trait]
+        impl Client for RejectingClient {
+            async fn send(&self, _write_key: String, _msg: Message) -> crate::Result<()> {
+                Err(crate::Error::MessageTooLarge)
+            }
+        }
+
+        let removals = Arc::new(AtomicUsize::new(0));
+        let queue: Arc<Mutex<dyn AnalyticsEventQueue + Send>> =
+            Arc::new(Mutex::new(StuckRowQueue(removals.clone())));
+        let mut daemon = AnalyticsEventSendDaemon::new(
+            queue.clone(),
+            None,
+            "write-key".to_owned(),
+            RejectingClient,
+        );
+        daemon.start(tokio::runtime::Handle::current(), |_| {});
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            if removals.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(removals.load(Ordering::Relaxed), 1, "in the first back-off");
+        assert!(queue.try_lock().is_ok());
         daemon.stop();
     }
 
