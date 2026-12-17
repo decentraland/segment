@@ -54,6 +54,9 @@ pub trait AnalyticsEventQueue {
 
     /// Removes the event. `Err` means the event is still there.
     fn consume(&mut self, id: u64) -> Result<(), StoreError>;
+
+    /// The number of events held.
+    fn count(&self) -> Result<u64, StoreError>;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -152,6 +155,14 @@ impl AnalyticsEventQueue for PersistentAnalyticsEventQueue {
             .execute("DELETE FROM analytics_events WHERE id = ?1", params![id])
             .map(|_| ())
     }
+
+    fn count(&self) -> Result<u64, StoreError> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM analytics_events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|count| count.unsigned_abs())
+    }
 }
 
 pub struct InMemoryAnalyticsEventQueue {
@@ -215,6 +226,10 @@ impl AnalyticsEventQueue for InMemoryAnalyticsEventQueue {
 
         Ok(())
     }
+
+    fn count(&self) -> Result<u64, StoreError> {
+        Ok(self.events.len() as u64)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,6 +258,13 @@ impl AnalyticsEventQueue for CombinedAnalyticsEventQueue {
         match self {
             Self::Persistent(queue) => queue.consume(id),
             Self::InMemory(queue) => queue.consume(id),
+        }
+    }
+
+    fn count(&self) -> Result<u64, StoreError> {
+        match self {
+            Self::Persistent(queue) => queue.count(),
+            Self::InMemory(queue) => queue.count(),
         }
     }
 }
@@ -309,6 +331,41 @@ mod tests {
             })
             .collect();
         assert_eq!(events, ["second", "third"]);
+    }
+
+    #[test]
+    fn the_count_follows_enque_consume_and_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let queues: [Box<dyn AnalyticsEventQueue>; 2] = [
+            Box::new(InMemoryAnalyticsEventQueue::new(2)),
+            Box::new(
+                PersistentAnalyticsEventQueue::new(dir.path().join("queue.sqlite3"), 2).unwrap(),
+            ),
+        ];
+        for mut queue in queues {
+            assert_eq!(queue.count().unwrap(), 0);
+            for _ in 0..3 {
+                queue.enque(track()).unwrap();
+            }
+            assert_eq!(queue.count().unwrap(), 2);
+            let newest = queue.peek().unwrap().unwrap();
+            queue.consume(newest.id).unwrap();
+            assert_eq!(queue.count().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn the_count_includes_the_rows_of_an_earlier_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.sqlite3");
+        let mut owner = PersistentAnalyticsEventQueue::new(&path, 10).unwrap();
+        owner.enque(track()).unwrap();
+        owner.enque(track()).unwrap();
+        drop(owner);
+
+        let next = PersistentAnalyticsEventQueue::new(&path, 10).unwrap();
+
+        assert_eq!(next.count().unwrap(), 2);
     }
 
     #[test]
