@@ -379,6 +379,10 @@ mod tests {
         fn consume(&mut self, _id: u64) -> Result<(), rusqlite::Error> {
             Ok(())
         }
+
+        fn count(&self) -> Result<u64, rusqlite::Error> {
+            Ok(0)
+        }
     }
 
     struct EmptyQueue;
@@ -394,6 +398,10 @@ mod tests {
 
         fn consume(&mut self, _id: u64) -> Result<(), rusqlite::Error> {
             Ok(())
+        }
+
+        fn count(&self) -> Result<u64, rusqlite::Error> {
+            Ok(0)
         }
     }
 
@@ -411,6 +419,10 @@ mod tests {
 
         fn consume(&mut self, _id: u64) -> Result<(), rusqlite::Error> {
             Ok(())
+        }
+
+        fn count(&self) -> Result<u64, rusqlite::Error> {
+            Ok(0)
         }
     }
 
@@ -435,6 +447,10 @@ mod tests {
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
                 None,
             ))
+        }
+
+        fn count(&self) -> Result<u64, rusqlite::Error> {
+            Ok(0)
         }
     }
 
