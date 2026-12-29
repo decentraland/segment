@@ -60,6 +60,7 @@ pub struct Identify {
 
     /// The timestamp associated with this message.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
@@ -96,6 +97,7 @@ pub struct Track {
 
     /// The timestamp associated with this message.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
@@ -132,6 +134,7 @@ pub struct Page {
 
     /// The timestamp associated with this message.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
@@ -168,6 +171,7 @@ pub struct Screen {
 
     /// The timestamp associated with this message.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
@@ -205,6 +209,7 @@ pub struct Group {
 
     /// The timestamp associated with this message.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
@@ -239,6 +244,7 @@ pub struct Alias {
 
     /// The timestamp associated with this message.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
@@ -318,7 +324,7 @@ impl BatchMessage {
 /// documentation](https://segment.com/docs/spec/identify/#identities) for how
 /// user IDs and anonymous IDs should be used.
 #[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, try_from = "UserIds")]
 pub enum User {
     /// The user is identified only by a user ID.
     UserId {
@@ -340,6 +346,33 @@ pub enum User {
         #[serde(rename = "anonymousId")]
         anonymous_id: String,
     },
+}
+
+/// The IDs of a [`User`] as they appear in a message. Flattened into a message, a struct takes its
+/// fields out of the ones left for `extra`; an untagged enum leaves them there too, and the
+/// message then serializes them twice.
+#[derive(Deserialize)]
+struct UserIds {
+    #[serde(rename = "userId")]
+    user_id: Option<String>,
+    #[serde(rename = "anonymousId")]
+    anonymous_id: Option<String>,
+}
+
+impl TryFrom<UserIds> for User {
+    type Error = &'static str;
+
+    fn try_from(ids: UserIds) -> Result<Self, Self::Error> {
+        match (ids.user_id, ids.anonymous_id) {
+            (Some(user_id), Some(anonymous_id)) => Ok(Self::Both {
+                user_id,
+                anonymous_id,
+            }),
+            (Some(user_id), None) => Ok(Self::UserId { user_id }),
+            (None, Some(anonymous_id)) => Ok(Self::AnonymousId { anonymous_id }),
+            (None, None) => Err("a message needs a `userId` or an `anonymousId`"),
+        }
+    }
 }
 
 impl Display for User {
@@ -536,6 +569,95 @@ mod tests {
             .unwrap(),
             r#"{"batch":[{"type":"track","userId":"foo","event":"Foo","properties":{}},{"type":"track","userId":"bar","event":"Bar","properties":{}},{"type":"track","userId":"baz","event":"Baz","properties":{}}],"context":{"foo":"bar"}}"#
                 .to_owned(),
+        );
+    }
+
+    /// One item of each kind for each kind of user, with and without a timestamp, as JSON.
+    fn items() -> Vec<Value> {
+        let users = [
+            json!({ "userId": "u" }),
+            json!({ "anonymousId": "a" }),
+            json!({ "userId": "u", "anonymousId": "a" }),
+        ];
+        let kinds = [
+            json!({ "type": "identify", "traits": {} }),
+            json!({ "type": "track", "event": "e", "properties": {} }),
+            json!({ "type": "page", "name": "n", "properties": {} }),
+            json!({ "type": "screen", "name": "n", "properties": {} }),
+            json!({ "type": "group", "groupId": "g", "traits": {} }),
+            json!({ "type": "alias", "previousId": "p" }),
+        ];
+        let times = [json!({}), json!({ "timestamp": "2026-01-02T03:04:05Z" })];
+        let mut items = Vec::new();
+        for user in &users {
+            for kind in &kinds {
+                for time in &times {
+                    let mut item = json!({ "messageId": "m" });
+                    for part in [user, kind, time] {
+                        item.as_object_mut()
+                            .unwrap()
+                            .extend(part.as_object().unwrap().clone());
+                    }
+                    items.push(item);
+                }
+            }
+        }
+        items
+    }
+
+    #[test]
+    fn a_parsed_item_keeps_its_user_ids_out_of_the_extra_fields() {
+        for item in items() {
+            let parsed: BatchMessage = serde_json::from_value(item.clone())
+                .unwrap_or_else(|error| panic!("{item}: {error}"));
+            let (user, extra) = match &parsed {
+                BatchMessage::Identify(m) => (&m.user, &m.extra),
+                BatchMessage::Track(m) => (&m.user, &m.extra),
+                BatchMessage::Page(m) => (&m.user, &m.extra),
+                BatchMessage::Screen(m) => (&m.user, &m.extra),
+                BatchMessage::Group(m) => (&m.user, &m.extra),
+                BatchMessage::Alias(m) => (&m.user, &m.extra),
+            };
+            assert_eq!(
+                serde_json::to_value(user).unwrap().get("userId"),
+                item.get("userId")
+            );
+            assert_eq!(
+                serde_json::to_value(user).unwrap().get("anonymousId"),
+                item.get("anonymousId")
+            );
+            assert_eq!(extra.keys().collect::<Vec<_>>(), ["messageId"], "{item}");
+        }
+    }
+
+    // The OPFS queue saves a list of messages, and saves what it read again.
+    #[test]
+    fn a_list_of_batches_reads_back_the_same_each_time_it_is_saved() {
+        let batch: Vec<BatchMessage> = items()
+            .into_iter()
+            .map(|item| {
+                serde_json::from_value(item.clone())
+                    .unwrap_or_else(|error| panic!("{item}: {error}"))
+            })
+            .collect();
+        let saved = vec![Message::Batch(Batch {
+            batch,
+            extra: [("writeKey".to_owned(), json!("k"))].into_iter().collect(),
+            ..Default::default()
+        })];
+        let mut messages = saved.clone();
+        for _ in 0..2 {
+            let text = serde_json::to_string(&messages).unwrap();
+            messages = serde_json::from_str(&text).unwrap();
+            assert_eq!(messages, saved);
+        }
+    }
+
+    #[test]
+    fn a_user_without_an_id_is_refused() {
+        assert!(serde_json::from_value::<User>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<Track>(json!({ "event": "e", "properties": {} })).is_err()
         );
     }
 }

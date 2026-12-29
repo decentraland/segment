@@ -299,7 +299,7 @@ impl CombinedAnalyticsEventQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{Track, User};
+    use crate::message::{Batch, Track, User};
     use rusqlite::ErrorCode;
 
     fn track() -> Message {
@@ -331,6 +331,39 @@ mod tests {
             })
             .collect();
         assert_eq!(events, ["second", "third"]);
+    }
+
+    // A row that does not read back is deleted by `peek`, so its events are never sent.
+    #[test]
+    fn a_batch_of_parsed_events_reads_back_from_sqlite_each_time_it_is_saved() {
+        let item = serde_json::from_value(serde_json::json!({
+            "type": "track",
+            "userId": "u",
+            "event": "e",
+            "properties": {},
+            "timestamp": "2026-01-02T03:04:05Z",
+            "messageId": "m",
+        }))
+        .unwrap();
+        let batch = Message::Batch(Batch {
+            batch: vec![item],
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.sqlite3");
+        let mut message = batch.clone();
+        for _ in 0..2 {
+            PersistentAnalyticsEventQueue::new(path.clone(), 10)
+                .unwrap()
+                .enque(message)
+                .unwrap();
+            let mut reopened = PersistentAnalyticsEventQueue::new(path.clone(), 10).unwrap();
+            let event = reopened.peek().unwrap().unwrap();
+            assert_eq!(event.message, batch);
+            assert_eq!(reopened.count().unwrap(), 1);
+            reopened.consume(event.id).unwrap();
+            message = event.message;
+        }
     }
 
     #[test]
