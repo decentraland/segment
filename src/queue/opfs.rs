@@ -100,6 +100,10 @@ impl AnalyticsEventQueue for OpfsAnalyticsEventQueue {
         self.changed();
         Ok(())
     }
+
+    fn count(&self) -> Result<u64, StoreError> {
+        self.events.count()
+    }
 }
 
 /// The contents of an [`OpfsAnalyticsEventQueue`] at one moment, to write. Dropped unwritten (a
